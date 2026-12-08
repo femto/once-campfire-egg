@@ -1,5 +1,10 @@
 // One-use encrypted notices. AES-GCM authenticates the expiry and text.
-uses alloc, rand, time
+uses alloc
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 allow unsafe
 link "cfwebhook"
 link "crypto"

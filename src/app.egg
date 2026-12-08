@@ -1,5 +1,10 @@
 // Routing, and what one worker keeps between requests.
-uses alloc, fs, net, rand, thread, time
+uses alloc, fs, net, thread
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 
 const http = @import("http.egg")
 const html = @import("html.egg")
@@ -52,6 +57,8 @@ const Config = struct {
     // CAMPFIRE_RESPONSE_CACHE=0 only whole responses).
     cache: bool
     response_cache: bool
+    // Caches every worker shares (CAMPFIRE_SHARED=1), or each its own.
+    shared: bool
 }
 
 const Context = owned struct {
@@ -106,15 +113,22 @@ const Context = owned struct {
     }
 }
 
-fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd)) !Context {
+fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd), sink global: Atomic, sink responses: ConcurrentMap(Buf(u8), respcache.Resp), sink responses_used: Atomic, sink frags: ConcurrentMap(i64, fragcache.Frag), sink frags_used: Atomic) !Context {
     const db = sqlite.open(a, cfg.db_path) catch |e| {
+        global.close()
+        responses.close()
+        responses_used.close()
+        frags.close()
+        frags_used.close()
         lock_rx.close()
         lock_tx.close()
         cable_tx.close()
         hub_tx.close()
         return e
     }
-    const cache = respcache.open(a, cfg.db_path, cfg.cache, cfg.cache and cfg.response_cache) catch |e| {
+    const cache = respcache.open(a, cfg.db_path, cfg.cache, cfg.cache and cfg.response_cache, cfg.shared, global, responses, responses_used) catch |e| {
+        frags.close()
+        frags_used.close()
         db.close()
         lock_rx.close()
         lock_tx.close()
@@ -142,7 +156,7 @@ fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lo
         .assets = cfg.assets,
         .cache = cache,
         .files_sent = filecache.open(),
-        .frags = fragcache.open(cfg.cache),
+        .frags = fragcache.open(cfg.cache, cfg.shared, frags, frags_used),
         .pieces = splice.open(cfg.cache),
         .lock_rx = lock_rx,
         .lock_tx = lock_tx,
@@ -499,12 +513,7 @@ fn cache_key(a: Allocator, route: str, user: i64, req: http.Request) Buf(u8) {
 // Send a cached response for key if there is one of generation gen; own
 // are this request's own headers. Whether it did.
 fn cached(c: TcpConn, a: Allocator, inout ctx: Context, req: http.Request, gen: i64, key: []u8, own: []u8) !bool {
-    const i = try ctx.cache.find(a, gen, key, ctx.clock.now())
-    if (i < 0) {
-        return false
-    }
-    try ctx.cache.send(c, a, i, own, req)
-    return true
+    return ctx.cache.serve(c, a, gen, key, ctx.clock.now(), own, req)
 }
 
 // Send a page as HTML (gzipped if asked), and keep it for key.
@@ -2694,7 +2703,7 @@ fn download_attachment(c: TcpConn, a: Allocator, inout ctx: Context, req: http.R
     defer a.free(path)
     const data = ctx.fs.read(a, path) catch { return not_found(c, a, req) }
     defer a.free(data)
-    const inline = want_preview or (text.contains(req.query, "inline=1") and (type == "image/png" or type == "image/jpeg" or type == "image/gif" or type == "image/webp" or text.starts_with(type, "video/") or text.starts_with(type, "audio/")))
+    const shown_inline = want_preview or (text.contains(req.query, "inline=1") and (type == "image/png" or type == "image/jpeg" or type == "image/gif" or type == "image/webp" or text.starts_with(type, "video/") or text.starts_with(type, "audio/")))
     const filename = st.text(a, 2)
     defer a.free(filename)
     var escaped: Buf(u8) = .empty
@@ -2705,7 +2714,7 @@ fn download_attachment(c: TcpConn, a: Allocator, inout ctx: Context, req: http.R
     for (escaped) |ch| {
         if (ch == '+') { a.append_str(&encoded, "%20") } else { a.push(&encoded, ch) }
     }
-    const headers = a.concat("Content-Type: ", type, "\r\nContent-Disposition: ", if (inline) "inline" else "attachment", "; filename*=UTF-8''", encoded, "\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private\r\n")
+    const headers = a.concat("Content-Type: ", type, "\r\nContent-Disposition: ", if (shown_inline) "inline" else "attachment", "; filename*=UTF-8''", encoded, "\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private\r\n")
     defer a.free(headers)
     return http.file_response(c, a, req, headers, data)
 }

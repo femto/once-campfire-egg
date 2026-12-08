@@ -10,7 +10,7 @@
 // an older one misses or is dropped, so nothing rendered from data older
 // than a commit is kept past it. Entries also expire after 15 s, for what
 // shows the time.
-uses alloc, net
+uses alloc, net, thread
 
 const sqlite = @import("sqlite.egg")
 const http = @import("http.egg")
@@ -18,6 +18,19 @@ const http = @import("http.egg")
 const TTL_NS = 15000000000
 const MAX_BODY = 1048576
 const MAX_ENTRIES = 64
+// With CAMPFIRE_SHARED=1, one map for every worker, of at most this many
+// bytes and responses. When full, stale ones go first, then the oldest,
+// down to three quarters.
+const MAX_SHARED_BYTES = 67108864
+const MAX_SHARED_ENTRIES = 1024
+
+// A response in the shared map, of the generation it was made in.
+const Resp = struct {
+    gen: i64
+    headers: Buf(u8)
+    body: Buf(u8)
+    expires_ns: i64
+}
 
 const Entry = owned struct {
     key: Buf(u8)
@@ -39,12 +52,23 @@ const Cache = owned struct {
     // responses are kept.
     on: bool
     store: bool
+    // Shared: the generation is every worker's, and responses are kept in
+    // one map; each worker still watches the database with its observer,
+    // and a commit any of them sees starts a new generation for all.
+    shared: bool
+    global: Atomic
+    responses: ConcurrentMap(Buf(u8), Resp)
+    // The bytes of headers and bodies in responses.
+    used: Atomic
     observer: sqlite.Db
     version: i64
     generation: i64
     entries: Buf(Entry)
 
     fn close(sink self: Cache, a: Allocator) void {
+        self.global.close()
+        self.responses.close()
+        self.used.close()
         self.observer.close()
         a.free(self.entries)
         @forget(self)
@@ -61,11 +85,61 @@ const Cache = owned struct {
             const v = st.int(0)
             if (v != self.version) {
                 self.version = v
-                self.generation = self.generation + 1
-                a.free(@replace(&self.entries, .empty))
+                if (self.shared) {
+                    _ = self.global.add(1)
+                } else {
+                    self.generation = self.generation + 1
+                    a.free(@replace(&self.entries, .empty))
+                }
             }
         }
+        if (self.shared) {
+            return self.global.load()
+        }
         return self.generation
+    }
+
+    // Send the response kept for key, if it is of generation gen and
+    // fresh; whether it did.
+    fn serve(inout self: Cache, c: TcpConn, a: Allocator, gen: i64, key: []u8, now_ns: i64, own: []u8, req: http.Request) !bool {
+        if (!self.shared) {
+            const i = try self.find(a, gen, key, now_ns)
+            if (i < 0) {
+                return false
+            }
+            try self.send(c, a, i, own, req)
+            return true
+        }
+        if (!self.store or try self.generation_now(a) != gen) {
+            return false
+        }
+        const h = self.responses.get(key) orelse return false
+        defer h.close()
+        if (h.get().gen != gen or h.get().expires_ns <= now_ns) {
+            return false
+        }
+        try http.conditional(c, a, req, own, h.get().headers, h.get().body)
+        return true
+    }
+
+    // Drop stale responses, then the oldest, until the shared map is at
+    // three quarters of its bounds.
+    fn make_room(inout self: Cache, a: Allocator, gen: i64, now_ns: i64) void {
+        const all = self.responses.entries(a)
+        defer a.free(all)
+        for (all) |e| {
+            if ((e.val.get().gen != gen or e.val.get().expires_ns <= now_ns) and self.responses.remove_if(e.key, e.val)) {
+                _ = self.used.add(0 - size(e.val.get()))
+            }
+        }
+        for (all) |e| {
+            if (self.used.load() <= MAX_SHARED_BYTES / 4 * 3 and self.responses.count() <= MAX_SHARED_ENTRIES / 4 * 3) {
+                break
+            }
+            if (e.val.get().gen == gen and e.val.get().expires_ns > now_ns and self.responses.remove_if(e.key, e.val)) {
+                _ = self.used.add(0 - size(e.val.get()))
+            }
+        }
     }
 
     // Where the entry for key is, if it is of generation gen and fresh; -1
@@ -97,6 +171,17 @@ const Cache = owned struct {
         if (!self.store or @len(body) > MAX_BODY or try self.generation_now(a) != gen) {
             return
         }
+        if (self.shared) {
+            if (self.used.load() + @len(headers) + @len(body) > MAX_SHARED_BYTES or self.responses.count() >= MAX_SHARED_ENTRIES) {
+                self.make_room(a, gen, now_ns)
+            }
+            _ = self.used.add(@len(headers) + @len(body))
+            if (self.responses.put(a, key, Resp{ .gen = gen, .headers = a.concat(headers, ""), .body = a.concat(body, ""), .expires_ns = now_ns + TTL_NS })) |old| {
+                _ = self.used.add(0 - size(old.get()))
+                old.close()
+            }
+            return
+        }
         // In place of the same key's expired entry, or of the first when full.
         var i = 0
         while (i < @len(self.entries) and self.entries[i].key != key) {
@@ -115,6 +200,17 @@ const Cache = owned struct {
     }
 }
 
-fn open(a: Allocator, path: []u8, on: bool, store: bool) !Cache {
-    return Cache{ .on = on, .store = store, .observer = try sqlite.open_readonly(a, path), .version = -1, .generation = 0, .entries = .empty }
+// A shared response's bytes.
+fn size(r: Resp) i64 {
+    return @len(r.headers) + @len(r.body)
+}
+
+fn open(a: Allocator, path: []u8, on: bool, store: bool, shared: bool, sink global: Atomic, sink responses: ConcurrentMap(Buf(u8), Resp), sink used: Atomic) !Cache {
+    const observer = sqlite.open_readonly(a, path) catch |e| {
+        global.close()
+        responses.close()
+        used.close()
+        return e
+    }
+    return Cache{ .on = on, .store = store, .shared = shared, .global = global, .responses = responses, .used = used, .observer = observer, .version = -1, .generation = 0, .entries = .empty }
 }

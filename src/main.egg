@@ -1,7 +1,12 @@
 // ONCE Campfire in Egg. A fixed pool of worker threads takes connections
 // from a queue; each worker has its own SQLite connection, since threads
 // share nothing.
-uses alloc, args, fs, net, rand, thread, time, io
+uses alloc, args, fs, net, thread, io
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 
 const text = @import("std/text")
 const http = @import("http.egg")
@@ -14,6 +19,8 @@ const push = @import("push.egg")
 const crypto = @import("crypto.egg")
 const codec = @import("codec.egg")
 const sys = @import("sys.egg")
+const respcache = @import("respcache.egg")
+const fragcache = @import("fragcache.egg")
 
 const Worker = owned struct {
     t: Thread
@@ -44,9 +51,9 @@ fn serve(c: TcpConn, a: Allocator, inout ctx: app.Context) !void {
     }
 }
 
-fn work(sink jobs: Receiver(TcpConn), sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd), io: Io, a: Allocator, clock: Clock, rng: Random, files: Fs, cfg: app.Config) void {
+fn work(sink jobs: Receiver(TcpConn), sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd), sink global: Atomic, sink responses: ConcurrentMap(Buf(u8), respcache.Resp), sink responses_used: Atomic, sink frags: ConcurrentMap(i64, fragcache.Frag), sink frags_used: Atomic, io: Io, a: Allocator, clock: Clock, rng: Random, files: Fs, cfg: app.Config) void {
     defer jobs.close()
-    var ctx = app.open(a, cfg, clock, rng, files, lock_rx, lock_tx, cable_tx, hub_tx) catch |e| {
+    var ctx = app.open(a, cfg, clock, rng, files, lock_rx, lock_tx, cable_tx, hub_tx, global, responses, responses_used, frags, frags_used) catch |e| {
         io.eprint("cannot open ", cfg.db_path, ": ", @errorName(e))
         return
     }
@@ -96,7 +103,7 @@ fn checkpointer(sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), io: Io
 
 // Isolated background HTTP delivery; its own DB connection and caches.
 fn webhook_work(sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd), io: Io, a: Allocator, threads: Threads, clock: Clock, rng: Random, files: Fs, cfg: app.Config) void {
-    var ctx = app.open(a, cfg, clock, rng, files, lock_rx, lock_tx, cable_tx, hub_tx) catch |e| {
+    var ctx = app.open(a, cfg, clock, rng, files, lock_rx, lock_tx, cable_tx, hub_tx, threads.atomic(0), threads.map(Buf(u8), respcache.Resp), threads.atomic(0), threads.map(i64, fragcache.Frag), threads.atomic(0)) catch |e| {
         io.eprint("cannot open webhook worker: ", @errorName(e))
         return
     }
@@ -146,7 +153,9 @@ fn make_dirs(files: Fs, path: []u8) void {
     }
 }
 
-fn main(io: Io, args: Args, net: Net, a: Allocator, threads: Threads, clock: Clock, rng: Random, files: Fs) !void {
+fn main(io: Io, args: Args, net: Net, a: Allocator, threads: Threads, files: Fs) !void {
+    const clock = Clock{}
+    const rng = Random{}
     const port_text = args.env("HTTP_PORT") orelse "3000"
     const port = text.parse_int(port_text) orelse -1
     if (port < 0 or port > 65535) {
@@ -202,11 +211,12 @@ fn main(io: Io, args: Args, net: Net, a: Allocator, threads: Threads, clock: Clo
         .assets = args.env("CAMPFIRE_ASSETS_PATH") orelse "build/assets",
         .cache = (args.env("CAMPFIRE_CACHE") orelse "1") != "0",
         .response_cache = (args.env("CAMPFIRE_RESPONSE_CACHE") orelse "1") != "0",
+        .shared = (args.env("CAMPFIRE_SHARED") orelse "0") == "1",
     }
     const open_files = sys.raise_open_files()
     const listener = try net.tcp_listen("0.0.0.0", port)
     defer listener.close()
-    io.eprint("campfire listening on ", listener.port(), " with ", workers, " workers", if (!cfg.cache) "" else if (cfg.response_cache) ", caching responses" else ", caching messages", "; open files: ", open_files)
+    io.eprint("campfire listening on ", listener.port(), " with ", workers, " workers", if (!cfg.cache) "" else if (cfg.response_cache) ", caching responses" else ", caching messages", if (cfg.cache and cfg.shared) " (shared)" else "", "; open files: ", open_files)
 
     // The database's writers take turns through this one token, rather than
     // wait on SQLite's lock, which lets some wait for seconds under load.
@@ -224,6 +234,12 @@ fn main(io: Io, args: Args, net: Net, a: Allocator, threads: Threads, clock: Clo
     threads.spawn(cable.run, upgrades, cmds, hub_tx.clone(), lock.clone(), lock_tx.clone(), turbo.key(a, cfg.secret), io, net, a, threads, clock, cfg.db_path, if (loops < 1) 1 else if (loops > 62) 62 else loops).detach()
     threads.spawn(checkpointer, lock.clone(), lock_tx.clone(), io, a, threads, cfg.db_path).detach()
     threads.spawn(webhook_work, lock.clone(), lock_tx.clone(), cable_tx.clone(), hub_tx.clone(), io, a, threads, clock, rng, files, cfg).detach()
+    // The shared caches (CAMPFIRE_SHARED=1); each worker holds them.
+    const global = threads.atomic(0)
+    const responses = threads.map(Buf(u8), respcache.Resp)
+    const responses_used = threads.atomic(0)
+    const frags = threads.map(i64, fragcache.Frag)
+    const frags_used = threads.atomic(0)
     const jobs = threads.channel(TcpConn, 64)
     const queue = jobs.sender()
     var pool: Buf(Worker) = .empty
@@ -231,10 +247,15 @@ fn main(io: Io, args: Args, net: Net, a: Allocator, threads: Threads, clock: Clo
     defer queue.close()      // first: they finish what is queued, and stop
     var i = 0
     while (i < workers) {
-        a.push(&pool, Worker{ .t = threads.spawn(work, jobs.clone(), lock.clone(), lock_tx.clone(), cable_tx.clone(), hub_tx.clone(), io, a, clock, rng, files, cfg) })
+        a.push(&pool, Worker{ .t = threads.spawn(work, jobs.clone(), lock.clone(), lock_tx.clone(), cable_tx.clone(), hub_tx.clone(), global.clone(), responses.clone(), responses_used.clone(), frags.clone(), frags_used.clone(), io, a, clock, rng, files, cfg) })
         i = i + 1
     }
     jobs.close()
+    global.close()
+    responses.close()
+    responses_used.close()
+    frags.close()
+    frags_used.close()
     lock.close()
     lock_tx.close()
     cable_tx.close()

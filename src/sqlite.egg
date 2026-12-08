@@ -94,7 +94,7 @@ const Db = owned struct {
             // Already in use: this one is finalized when done.
             return Stmt{ .handle = st, .entry = null }
         }
-        const fresh = self.cache.*.a.create(Entry{ .key = key, .len = @len(sql), .stmt = st, .busy = true, .next = self.cache.*.first })
+        const fresh = self.cache.*.a.leak(Entry{ .key = key, .len = @len(sql), .stmt = st, .busy = true, .next = self.cache.*.first })
         self.cache.*.first = fresh
         return Stmt{ .handle = st, .entry = fresh }
     }
@@ -287,5 +287,5 @@ fn open_with(a: Allocator, path: []u8, flags: i32) !Db {
         return error.Open
     }
     _ = sqlite3_busy_timeout(h, 5000)
-    return Db{ .handle = h, .cache = a.create(Cache{ .a = a, .first = null }) }
+    return Db{ .handle = h, .cache = a.leak(Cache{ .a = a, .first = null }) }
 }

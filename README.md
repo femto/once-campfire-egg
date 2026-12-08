@@ -58,7 +58,10 @@ By default each
 worker keeps, as the Rust app does for the process, whole responses until
 the next commit, messages' HTML, and each page's gzip in pieces it splices
 together (src/respcache.egg, src/fragcache.egg, src/splice.egg). With
-`CAMPFIRE_CACHE=0` it renders and gzips every page.
+`CAMPFIRE_CACHE=0` it renders and gzips every page. With
+`CAMPFIRE_SHARED=1` the workers share whole responses and messages' HTML
+in Egg's `ConcurrentMap`s instead of each keeping its own (the gzip pieces
+stay per worker); docs/benchmark.md has what that changes.
 In a 4 + 4 core Linux VM (2026-11-09), requests a second, against
 once-campfire-rust with its caches:
 
@@ -96,8 +99,9 @@ runs (Debian, zlib-ng).
 
 `make test-accounts` checks group Ping membership, profile password
 preservation, session metadata, login limits and sign-out using a disposable
-database. The WebSocket framing is Egg's `std/ws`, so `EGG_DIR` needs Egg
-v0.2.2 or newer, the version Docker pins.
+database. `EGG_DIR` needs Egg's main from `cb31877` on (after v0.2.5:
+`std/time` and `std/rand` in place of the clock and random capabilities,
+`a.leak`, and the shared maps), the version Docker pins.
 
 `make test-webhooks` exercises real local callbacks, signed mentions, payloads,
 text and binary replies, attachment permissions, timeout handling, sender

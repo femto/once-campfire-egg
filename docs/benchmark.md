@@ -53,6 +53,41 @@ warmup, then 8 s per sample.
 (`ghcr.io/basecamp/once-campfire-rust:main`, revision `6dae2fd`), with its
 caches.
 
+## Shared caches: CAMPFIRE_SHARED=1, 2026-12-08
+
+The same binary with each worker's caches (`0`) and with responses and
+messages' HTML in one `ConcurrentMap` each for all 32 workers, the
+generation in an `Atomic` (`1`). A MacBook, 8 cores, with the load
+generator on the same machine and no pinning, so only differences that
+hold in all three alternating rounds count. Medians, requests a second,
+David's, 32 readers and 16 posters:
+
+| | each worker | shared |
+| --- | ---: | ---: |
+| room page | 46068 | 44230 |
+| messages page | 48648 | 48597 |
+| sidebar | 54900 | 53670 |
+| search | 54251 | 53654 |
+| memory after the reads | 105 MiB | 57 MiB |
+| posts alone | 2807 | 2788 |
+| posts, with room-page reads | 1610 | 1713 |
+| room-page reads, with posts | 11230 | 10142 |
+
+- Reads alone: the same, but for about 4% on the room page in every round
+  (the map's lock and a holder taken and closed per hit), in about half
+  the memory: one copy of each page, not 32.
+- Posts: the same; a post's cost is SQLite's and the write token's.
+- Reads during posts: some 1,700 commits a second end a generation every
+  half millisecond, so neither cache hits much. With
+  `CAMPFIRE_RESPONSE_CACHE=0` the rounds swung too far to rank (shared:
+  reads 1605-4017, posts 574-1952; each worker: reads 1358-1563, posts
+  1810-1928). Shared entries of past generations stay until a map is full
+  (64 MiB or 1024 responses, 64 MiB or 65536 messages), so under posts the
+  shared process was the larger (335-450 MiB against 240-310; measured
+  with the earlier bounds of 1024 responses and 16384 messages).
+
+A post's own readback found the new message every time in both modes.
+
 ## GitHub Actions, ubuntu-latest, 2 + 2 cores
 
 [Run 41987883777](https://github.com/femto/once-campfire-egg/actions/runs/41987883777),
