@@ -96,8 +96,9 @@ runs (Debian, zlib-ng).
 
 `make test-accounts` checks group Ping membership, profile password
 preservation, session metadata, login limits and sign-out using a disposable
-database. The WebSocket framing is Egg's `std/ws`, so `EGG_DIR` needs Egg
-v0.2.2 or newer, the version Docker pins.
+database. `EGG_DIR` needs Egg's main from `cb31877` on (after v0.2.5:
+`std/time` and `std/rand` in place of the clock and random capabilities,
+`a.leak`, and the shared maps), the version Docker pins.
 
 `make test-webhooks` exercises real local callbacks, signed mentions, payloads,
 text and binary replies, attachment permissions, timeout handling, sender

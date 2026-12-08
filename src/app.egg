@@ -1,5 +1,10 @@
 // Routing, and what one worker keeps between requests.
-uses alloc, fs, net, rand, thread, time
+uses alloc, fs, net, thread
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 
 const http = @import("http.egg")
 const html = @import("html.egg")
@@ -2694,7 +2699,7 @@ fn download_attachment(c: TcpConn, a: Allocator, inout ctx: Context, req: http.R
     defer a.free(path)
     const data = ctx.fs.read(a, path) catch { return not_found(c, a, req) }
     defer a.free(data)
-    const inline = want_preview or (text.contains(req.query, "inline=1") and (type == "image/png" or type == "image/jpeg" or type == "image/gif" or type == "image/webp" or text.starts_with(type, "video/") or text.starts_with(type, "audio/")))
+    const shown_inline = want_preview or (text.contains(req.query, "inline=1") and (type == "image/png" or type == "image/jpeg" or type == "image/gif" or type == "image/webp" or text.starts_with(type, "video/") or text.starts_with(type, "audio/")))
     const filename = st.text(a, 2)
     defer a.free(filename)
     var escaped: Buf(u8) = .empty
@@ -2705,7 +2710,7 @@ fn download_attachment(c: TcpConn, a: Allocator, inout ctx: Context, req: http.R
     for (escaped) |ch| {
         if (ch == '+') { a.append_str(&encoded, "%20") } else { a.push(&encoded, ch) }
     }
-    const headers = a.concat("Content-Type: ", type, "\r\nContent-Disposition: ", if (inline) "inline" else "attachment", "; filename*=UTF-8''", encoded, "\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private\r\n")
+    const headers = a.concat("Content-Type: ", type, "\r\nContent-Disposition: ", if (shown_inline) "inline" else "attachment", "; filename*=UTF-8''", encoded, "\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private\r\n")
     defer a.free(headers)
     return http.file_response(c, a, req, headers, data)
 }

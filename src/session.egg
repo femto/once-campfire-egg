@@ -1,6 +1,11 @@
 // Signing in: the users table, bcrypt, a new sessions row, and the signed
 // session_token cookie that names it (Authentication in the Rails app).
-uses alloc, rand, time
+uses alloc
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 
 const sqlite = @import("sqlite.egg")
 const codec = @import("codec.egg")

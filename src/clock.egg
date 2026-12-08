@@ -1,0 +1,27 @@
+// The clock and random bytes, as values passed where they are used. Since
+// Egg 0.2.6 they are std/time and std/rand rather than capabilities; these
+// keep the calls (clock.now(), rng.fill(&b)) and the parameters that show
+// which code reads them.
+uses alloc
+
+const time = @import("std/time")
+const rand = @import("std/rand")
+
+const Clock = struct {
+    // Nanoseconds since 1970-01-01 UTC.
+    fn now(self: Clock) i64 {
+        return time.now()
+    }
+
+    // Nanoseconds since an unspecified start, never decreasing.
+    fn monotonic(self: Clock) i64 {
+        return time.monotonic()
+    }
+}
+
+const Random = struct {
+    // Every byte of b from the system's cryptographic random source.
+    fn fill(self: Random, inout b: Buf(u8)) void {
+        rand.fill(&b[0..])
+    }
+}

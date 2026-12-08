@@ -1,4 +1,9 @@
-uses alloc, fs, rand, time
+uses alloc, fs
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 const richtext = @import("richtext.egg")
 const sanitize = @import("sanitize.egg")
 const http = @import("http.egg")

@@ -1,7 +1,12 @@
 // ONCE Campfire in Egg. A fixed pool of worker threads takes connections
 // from a queue; each worker has its own SQLite connection, since threads
 // share nothing.
-uses alloc, args, fs, net, rand, thread, time, io
+uses alloc, args, fs, net, thread, io
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 
 const text = @import("std/text")
 const http = @import("http.egg")
@@ -146,7 +151,9 @@ fn make_dirs(files: Fs, path: []u8) void {
     }
 }
 
-fn main(io: Io, args: Args, net: Net, a: Allocator, threads: Threads, clock: Clock, rng: Random, files: Fs) !void {
+fn main(io: Io, args: Args, net: Net, a: Allocator, threads: Threads, files: Fs) !void {
+    const clock = Clock{}
+    const rng = Random{}
     const port_text = args.env("HTTP_PORT") orelse "3000"
     const port = text.parse_int(port_text) orelse -1
     if (port < 0 or port > 65535) {

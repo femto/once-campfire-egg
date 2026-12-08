@@ -1,6 +1,11 @@
 // Hashes and password checks from C: OpenSSL's libcrypto for PBKDF2 and
 // HMAC, and crypt_blowfish (vendor/) for bcrypt.
-uses alloc, rand
+uses alloc
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 allow unsafe
 link "crypto"
 link "cfbcrypt"

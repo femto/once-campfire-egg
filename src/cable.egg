@@ -10,7 +10,12 @@
 // What is broadcast goes through the hub, a thread that hands it to every
 // loop; a loop sends it to its sockets that listen to its stream, the
 // frame made once for each subscription's identifier.
-uses alloc, io, net, thread, time
+uses alloc, io, net, thread
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 
 const ws = @import("std/ws")
 const json = @import("json.egg")

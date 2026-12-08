@@ -1,7 +1,12 @@
 // bin/rails db:prepare, at start: an empty database gets the schema (and
 // is marked migrated, as db:schema:load marks it); one already set up must
 // have every migration; either way, the indexes once-campfire-rust adds.
-uses alloc, time
+uses alloc
+
+const clock_mod = @import("clock.egg")
+const Clock = clock_mod.Clock
+const Random = clock_mod.Random
+
 
 const sqlite = @import("sqlite.egg")
 const schema = @import("schema.egg")
