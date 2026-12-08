@@ -113,19 +113,22 @@ const Context = owned struct {
     }
 }
 
-fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd), sink global: Atomic, sink responses: ConcurrentMap(Buf(u8), respcache.Resp), sink frags: ConcurrentMap(i64, fragcache.Frag)) !Context {
+fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd), sink global: Atomic, sink responses: ConcurrentMap(Buf(u8), respcache.Resp), sink responses_used: Atomic, sink frags: ConcurrentMap(i64, fragcache.Frag), sink frags_used: Atomic) !Context {
     const db = sqlite.open(a, cfg.db_path) catch |e| {
         global.close()
         responses.close()
+        responses_used.close()
         frags.close()
+        frags_used.close()
         lock_rx.close()
         lock_tx.close()
         cable_tx.close()
         hub_tx.close()
         return e
     }
-    const cache = respcache.open(a, cfg.db_path, cfg.cache, cfg.cache and cfg.response_cache, cfg.shared, global, responses) catch |e| {
+    const cache = respcache.open(a, cfg.db_path, cfg.cache, cfg.cache and cfg.response_cache, cfg.shared, global, responses, responses_used) catch |e| {
         frags.close()
+        frags_used.close()
         db.close()
         lock_rx.close()
         lock_tx.close()
@@ -153,7 +156,7 @@ fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lo
         .assets = cfg.assets,
         .cache = cache,
         .files_sent = filecache.open(),
-        .frags = fragcache.open(cfg.cache, cfg.shared, frags),
+        .frags = fragcache.open(cfg.cache, cfg.shared, frags, frags_used),
         .pieces = splice.open(cfg.cache),
         .lock_rx = lock_rx,
         .lock_tx = lock_tx,

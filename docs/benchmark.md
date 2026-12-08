@@ -82,8 +82,9 @@ David's, 32 readers and 16 posters:
   `CAMPFIRE_RESPONSE_CACHE=0` the rounds swung too far to rank (shared:
   reads 1605-4017, posts 574-1952; each worker: reads 1358-1563, posts
   1810-1928). Shared entries of past generations stay until a map is full
-  (1024 responses, 16384 messages), so under posts the shared process was
-  the larger (335-450 MiB against 240-310).
+  (64 MiB or 1024 responses, 64 MiB or 65536 messages), so under posts the
+  shared process was the larger (335-450 MiB against 240-310; measured
+  with the earlier bounds of 1024 responses and 16384 messages).
 
 A post's own readback found the new message every time in both modes.
 
