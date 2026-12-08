@@ -58,7 +58,10 @@ By default each
 worker keeps, as the Rust app does for the process, whole responses until
 the next commit, messages' HTML, and each page's gzip in pieces it splices
 together (src/respcache.egg, src/fragcache.egg, src/splice.egg). With
-`CAMPFIRE_CACHE=0` it renders and gzips every page.
+`CAMPFIRE_CACHE=0` it renders and gzips every page. With
+`CAMPFIRE_SHARED=1` the workers share whole responses and messages' HTML
+in Egg's `ConcurrentMap`s instead of each keeping its own (the gzip pieces
+stay per worker); docs/benchmark.md has what that changes.
 In a 4 + 4 core Linux VM (2026-11-09), requests a second, against
 once-campfire-rust with its caches:
 

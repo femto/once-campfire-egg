@@ -5,10 +5,18 @@
 // store holds one generation's (see respcache): a request starts it with
 // the generation it took before signing in, and ends it with the current
 // one, which drops everything if a commit came in between.
-uses alloc
+uses alloc, thread
 
 // A worker's bound; the oldest go first.
 const MAX_BYTES = 8388608
+// With CAMPFIRE_SHARED=1, one map for every worker, of this many messages.
+const MAX_SHARED = 16384
+
+// A message's HTML in the shared map, of the generation it was made in.
+const Frag = struct {
+    gen: i64
+    html: Buf(u8)
+}
 
 const Entry = owned struct {
     id: i64
@@ -22,11 +30,16 @@ const Entry = owned struct {
 
 const Cache = owned struct {
     on: bool
+    // Shared: every worker's messages in one map, each tagged with its
+    // generation, so a commit needs no clearing: older ones stop matching.
+    shared: bool
+    frags: ConcurrentMap(i64, Frag)
     generation: i64
     entries: Buf(Entry)
     bytes: i64
 
     fn close(sink self: Cache, a: Allocator) void {
+        self.frags.close()
         a.free(self.entries)
         @forget(self)
     }
@@ -38,6 +51,10 @@ const Cache = owned struct {
 
     // At the start of a request, with the generation it took.
     fn begin(inout self: Cache, a: Allocator, gen: i64) void {
+        if (self.shared) {
+            self.generation = gen
+            return
+        }
         if (gen != self.generation) {
             self.clear(a)
             self.generation = gen
@@ -65,8 +82,48 @@ const Cache = owned struct {
         return -1
     }
 
+    // Message id's HTML onto out, if it is kept; whether it was.
+    fn append(self: Cache, a: Allocator, inout out: Buf(u8), id: i64) bool {
+        if (!self.on) {
+            return false
+        }
+        if (!self.shared) {
+            const i = self.find(id)
+            if (i < 0) {
+                return false
+            }
+            a.append_str(&out, self.entries[i].html)
+            return true
+        }
+        const h = self.frags.get(id) orelse return false
+        defer h.close()
+        if (h.get().gen != self.generation) {
+            return false
+        }
+        a.append_str(&out, h.get().html)
+        return true
+    }
+
     fn put(inout self: Cache, a: Allocator, id: i64, html: []u8) void {
         if (!self.on) {
+            return
+        }
+        if (self.shared) {
+            if (self.frags.count() >= MAX_SHARED) {
+                const all = self.frags.entries(a)
+                defer a.free(all)
+                for (all) |e| {
+                    if (e.val.get().gen != self.generation) {
+                        _ = self.frags.remove_if(e.key, e.val)
+                    }
+                }
+                if (self.frags.count() >= MAX_SHARED) {
+                    return
+                }
+            }
+            if (self.frags.put(a, id, Frag{ .gen = self.generation, .html = a.concat(html, "") })) |old| {
+                old.close()
+            }
             return
         }
         while (@len(self.entries) > 0 and self.bytes + @len(html) > MAX_BYTES) {
@@ -85,6 +142,6 @@ const Cache = owned struct {
     }
 }
 
-fn open(on: bool) Cache {
-    return Cache{ .on = on, .generation = -1, .entries = .empty, .bytes = 0 }
+fn open(on: bool, shared: bool, sink frags: ConcurrentMap(i64, Frag)) Cache {
+    return Cache{ .on = on, .shared = shared, .frags = frags, .generation = -1, .entries = .empty, .bytes = 0 }
 }

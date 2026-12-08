@@ -57,6 +57,8 @@ const Config = struct {
     // CAMPFIRE_RESPONSE_CACHE=0 only whole responses).
     cache: bool
     response_cache: bool
+    // Caches every worker shares (CAMPFIRE_SHARED=1), or each its own.
+    shared: bool
 }
 
 const Context = owned struct {
@@ -111,15 +113,19 @@ const Context = owned struct {
     }
 }
 
-fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd)) !Context {
+fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lock_rx: Receiver(bool), sink lock_tx: Sender(bool), sink cable_tx: Sender(cable.Upgrade), sink hub_tx: Sender(cable.Cmd), sink global: Atomic, sink responses: ConcurrentMap(Buf(u8), respcache.Resp), sink frags: ConcurrentMap(i64, fragcache.Frag)) !Context {
     const db = sqlite.open(a, cfg.db_path) catch |e| {
+        global.close()
+        responses.close()
+        frags.close()
         lock_rx.close()
         lock_tx.close()
         cable_tx.close()
         hub_tx.close()
         return e
     }
-    const cache = respcache.open(a, cfg.db_path, cfg.cache, cfg.cache and cfg.response_cache) catch |e| {
+    const cache = respcache.open(a, cfg.db_path, cfg.cache, cfg.cache and cfg.response_cache, cfg.shared, global, responses) catch |e| {
+        frags.close()
         db.close()
         lock_rx.close()
         lock_tx.close()
@@ -147,7 +153,7 @@ fn open(a: Allocator, cfg: Config, clock: Clock, rng: Random, files: Fs, sink lo
         .assets = cfg.assets,
         .cache = cache,
         .files_sent = filecache.open(),
-        .frags = fragcache.open(cfg.cache),
+        .frags = fragcache.open(cfg.cache, cfg.shared, frags),
         .pieces = splice.open(cfg.cache),
         .lock_rx = lock_rx,
         .lock_tx = lock_tx,
@@ -504,12 +510,7 @@ fn cache_key(a: Allocator, route: str, user: i64, req: http.Request) Buf(u8) {
 // Send a cached response for key if there is one of generation gen; own
 // are this request's own headers. Whether it did.
 fn cached(c: TcpConn, a: Allocator, inout ctx: Context, req: http.Request, gen: i64, key: []u8, own: []u8) !bool {
-    const i = try ctx.cache.find(a, gen, key, ctx.clock.now())
-    if (i < 0) {
-        return false
-    }
-    try ctx.cache.send(c, a, i, own, req)
-    return true
+    return ctx.cache.serve(c, a, gen, key, ctx.clock.now(), own, req)
 }
 
 // Send a page as HTML (gzipped if asked), and keep it for key.
